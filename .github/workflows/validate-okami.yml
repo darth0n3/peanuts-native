@@ -27,7 +27,27 @@ jobs:
           echo "$JAVA_HOME_21_X64/bin" >> "$GITHUB_PATH"
           export JAVA_HOME="$JAVA_HOME_21_X64"
           export PATH="$JAVA_HOME/bin:$PATH"
-          sdkmanager --sdk_root="$ANDROID_HOME" "platforms;android-36" "build-tools;36.0.0" "ndk;28.2.13676358" "cmake;3.22.1"
+          sdk_root="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-$RUNNER_TEMP/android-sdk}}"
+          mkdir -p "$sdk_root/cmdline-tools"
+          sdk_manager="$(command -v sdkmanager || true)"
+          if [ -z "$sdk_manager" ]; then
+            sdk_manager="$(find "$sdk_root/cmdline-tools" -type f -path '*/bin/sdkmanager' -print -quit)"
+          fi
+          if [ -z "$sdk_manager" ]; then
+            archive="$RUNNER_TEMP/commandlinetools-linux.zip"
+            curl --fail --location --retry 3 https://dl.google.com/android/repository/commandlinetools-linux-15859902_latest.zip -o "$archive"
+            echo "4e4c464f145a7512b57d088ac6c278c03c9eea610886b35a5e0804e74eedf583  $archive" | sha256sum --check
+            unzip -q "$archive" -d "$RUNNER_TEMP/android-cli"
+            mv "$RUNNER_TEMP/android-cli/cmdline-tools" "$sdk_root/cmdline-tools/validation"
+            sdk_manager="$sdk_root/cmdline-tools/validation/bin/sdkmanager"
+          fi
+          echo "ANDROID_HOME=$sdk_root" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$sdk_root" >> "$GITHUB_ENV"
+          echo "$(dirname "$sdk_manager")" >> "$GITHUB_PATH"
+          "$sdk_manager" --version
+          set +o pipefail
+          yes | "$sdk_manager" --sdk_root="$sdk_root" --licenses >/dev/null
+          "$sdk_manager" --sdk_root="$sdk_root" "platforms;android-36" "build-tools;36.0.0" "ndk;28.2.13676358" "cmake;3.22.1"
       - name: Check the profile
         run: |
           bash peanuts/scripts/check-profiles.sh 0100276009872000
