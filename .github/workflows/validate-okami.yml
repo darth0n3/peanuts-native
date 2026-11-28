@@ -11,7 +11,7 @@ permissions:
 jobs:
   build:
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -43,30 +43,63 @@ jobs:
           fi
           echo "ANDROID_HOME=$sdk_root" >> "$GITHUB_ENV"
           echo "ANDROID_SDK_ROOT=$sdk_root" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_HOME=$sdk_root/ndk/28.2.13676358" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_ROOT=$sdk_root/ndk/28.2.13676358" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK=$sdk_root/ndk/28.2.13676358" >> "$GITHUB_ENV"
           echo "$(dirname "$sdk_manager")" >> "$GITHUB_PATH"
           "$sdk_manager" --version
           set +o pipefail
           yes | "$sdk_manager" --sdk_root="$sdk_root" --licenses >/dev/null
           "$sdk_manager" --sdk_root="$sdk_root" "platforms;android-36" "build-tools;36.0.0" "ndk;28.2.13676358" "cmake;3.22.1"
+      - name: Install native-stage build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y zsh ninja-build cmake clang lld zlib1g-dev libssl-dev libicu-dev patch perl unzip
+          dotnet_dir="$RUNNER_TEMP/dotnet-sdk"
+          curl --fail --location --retry 3 https://dot.net/v1/dotnet-install.sh -o "$RUNNER_TEMP/dotnet-install.sh"
+          bash "$RUNNER_TEMP/dotnet-install.sh" --version 10.0.114 --install-dir "$dotnet_dir"
+          "$dotnet_dir/dotnet" --version
+          echo "DOTNET_ROOT=$dotnet_dir" >> "$GITHUB_ENV"
+          echo "$dotnet_dir" >> "$GITHUB_PATH"
+          echo "DOTNET_CLI_TELEMETRY_OPTOUT=1" >> "$GITHUB_ENV"
+          echo "DOTNET_NOLOGO=1" >> "$GITHUB_ENV"
       - name: Check the profile
         run: |
           bash peanuts/scripts/check-profiles.sh 0100276009872000
           python dm/peanuts/profile/gen_runtime_profile.py check-all
           python dm/tools/tests/test_docs.py
-      - name: Compile the source-only test APK
+      - name: Build native Android stage from source
+        run: |
+          stage_work="$RUNNER_TEMP/okami-native-stage"
+          echo "Source revision: $(git rev-parse HEAD)"
+          zsh peanuts/scripts/ondevice-stage.sh "$stage_work" all
+          echo "NX_PACK_STAGE=$stage_work/stage" >> "$GITHUB_ENV"
+          ls -lh "$stage_work/stage/lib"
+      - name: Compile the native-Prepare test APK
         working-directory: android/app
         run: |
-          ./gradlew apk -PnxApp=peanuts -PnxAppId=okamicivalidation -PnxLabel="Okami CI validation" -PnxGames=0100276009872000 -PnxPackEngine=fake
-      - name: Verify APK and embedded profile
+          ./gradlew apk -PnxApp=peanuts -PnxAppId=okamicivalidation -PnxLabel="Okami CI validation" -PnxGames=0100276009872000 -PnxPackEngine=native -PnxPackStage="$NX_PACK_STAGE"
+      - name: Verify APK, embedded profile and native stage
         run: |
           apk=android/app/out/nxnative-android-peanuts.apk
           "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify "$apk"
           python - "$apk" <<'PY'
-          import sys, zipfile
+          import io, sys, zipfile
           with zipfile.ZipFile(sys.argv[1]) as apk:
-              for name in ('assets/profiles/0100276009872000.profile.bin', 'lib/arm64-v8a/libnxhost.so', 'lib/arm64-v8a/libnxlaunch.so'):
+              libs = ('libnxhost.so', 'libnxlaunch.so', 'libpython3.14.so', 'libnxpack.so', 'libzbicdec.so', 'libcra.so', 'libdmsh_xlate.so', 'libSPIRV-Tools-shared.so', 'libdmsh_spvn.so', 'libdmsh_rwspin.so', 'libunoodle.so')
+              expected = ['assets/profiles/0100276009872000.profile.bin', 'assets/pack/python.zip', 'assets/pack/tools.zip', 'assets/pack/version.txt'] + ['lib/arm64-v8a/' + name for name in libs]
+              for name in expected:
                   assert apk.getinfo(name).file_size > 0, name
                   print(name, 'OK')
+              with zipfile.ZipFile(io.BytesIO(apk.read('assets/pack/python.zip'))) as py:
+                  assert any(name.endswith('/nxpack_worker') for name in py.namelist()), 'nxpack_worker missing from Python stage'
           PY
           sha256sum "$apk"
-          echo 'Source-only Android APK compiled; no game files, game pack, keys, or APK artifacts are uploaded.' >> "$GITHUB_STEP_SUMMARY"
+          echo 'Native-Prepare Android APK compiled and verified, including the on-device stage libraries. The test APK is available as an artifact; no game files, game pack, or encryption keys are uploaded.' >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload verified native APK
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: Okami-HD-Native-Android-Test
+          path: android/app/out/nxnative-android-peanuts.apk
+          if-no-files-found: error
+          retention-days: 14
