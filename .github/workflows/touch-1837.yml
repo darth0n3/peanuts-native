@@ -1,0 +1,125 @@
+name: Build PR 1837 test APKs
+on:
+  push:
+    branches: [validate-touch-1837]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    if: github.repository == 'darth0n3/peanuts-native'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      BASE_SHA: c9cc92eab05bb14e61638f76187c849344e451e8
+      HEAD_SHA: dd31a537c7eada30da4f345d877bf187052a7639
+      GAMES: '010015100B514000,0100000000010000,0100276009872000,01009BF0072D4000'
+    steps:
+      - name: Check out the PR merge commit and both parents
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ env.HEAD_SHA }}
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Check the baseline and prepare separate source trees
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$HEAD_SHA"
+          test "$(git rev-parse HEAD^2)" = "$BASE_SHA"
+          git worktree add --detach "$RUNNER_TEMP/base" "$BASE_SHA"
+          # The stage is built once from code shared by both versions.
+          git diff --exit-code "$BASE_SHA" "$HEAD_SHA" -- android/ondevice peanuts/scripts/ondevice-stage.sh dm/peanuts/pack_worker dm/gfx/tools
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.14'
+      - name: Install Python build dependencies
+        run: python -m pip install -r .github/requirements/lint.txt
+      - name: Select JDK 21 and Android SDK packages
+        run: |
+          echo "JAVA_HOME=$JAVA_HOME_21_X64" >> "$GITHUB_ENV"
+          echo "$JAVA_HOME_21_X64/bin" >> "$GITHUB_PATH"
+          export JAVA_HOME="$JAVA_HOME_21_X64"
+          export PATH="$JAVA_HOME/bin:$PATH"
+          sdk_root="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-$RUNNER_TEMP/android-sdk}}"
+          mkdir -p "$sdk_root/cmdline-tools"
+          sdk_manager="$(command -v sdkmanager || true)"
+          if [ -z "$sdk_manager" ]; then
+            sdk_manager="$(find "$sdk_root/cmdline-tools" -type f -path '*/bin/sdkmanager' -print -quit)"
+          fi
+          if [ -z "$sdk_manager" ]; then
+            archive="$RUNNER_TEMP/commandlinetools-linux.zip"
+            curl --fail --location --retry 3 https://dl.google.com/android/repository/commandlinetools-linux-15859902_latest.zip -o "$archive"
+            echo "4e4c464f145a7512b57d088ac6c278c03c9eea610886b35a5e0804e74eedf583  $archive" | sha256sum --check
+            unzip -q "$archive" -d "$RUNNER_TEMP/android-cli"
+            mv "$RUNNER_TEMP/android-cli/cmdline-tools" "$sdk_root/cmdline-tools/validation"
+            sdk_manager="$sdk_root/cmdline-tools/validation/bin/sdkmanager"
+          fi
+          echo "ANDROID_HOME=$sdk_root" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$sdk_root" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_HOME=$sdk_root/ndk/28.2.13676358" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_ROOT=$sdk_root/ndk/28.2.13676358" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK=$sdk_root/ndk/28.2.13676358" >> "$GITHUB_ENV"
+          echo "$(dirname "$sdk_manager")" >> "$GITHUB_PATH"
+          "$sdk_manager" --version
+          set +o pipefail
+          yes | "$sdk_manager" --sdk_root="$sdk_root" --licenses >/dev/null
+          "$sdk_manager" --sdk_root="$sdk_root" "platforms;android-36" "build-tools;36.0.0" "ndk;28.2.13676358" "cmake;3.22.1"
+      - name: Install native-stage build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y zsh ninja-build cmake clang lld zlib1g-dev libssl-dev libicu-dev patch perl unzip
+          dotnet_dir="$RUNNER_TEMP/dotnet-sdk"
+          curl --fail --location --retry 3 https://dot.net/v1/dotnet-install.sh -o "$RUNNER_TEMP/dotnet-install.sh"
+          bash "$RUNNER_TEMP/dotnet-install.sh" --version 10.0.114 --install-dir "$dotnet_dir"
+          "$dotnet_dir/dotnet" --version
+          echo "DOTNET_ROOT=$dotnet_dir" >> "$GITHUB_ENV"
+          echo "$dotnet_dir" >> "$GITHUB_PATH"
+          echo "DOTNET_CLI_TELEMETRY_OPTOUT=1" >> "$GITHUB_ENV"
+          echo "DOTNET_NOLOGO=1" >> "$GITHUB_ENV"
+      - name: Validate both routes and bundle the runner for the PC
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/pair"
+          git archive HEAD LICENSE peanuts/scripts/device_smoke.py peanuts/scripts/pr_ready.py dm/games/{010015100B514000,0100000000010000}/smoke.tsv | tar -x -C "$RUNNER_TEMP/pair"
+          cd "$RUNNER_TEMP/pair"
+          python -B peanuts/scripts/device_smoke.py routes --games 010015100B514000,0100000000010000
+      - name: Build native Prepare libraries
+        run: |
+          zsh peanuts/scripts/ondevice-stage.sh "$RUNNER_TEMP/native" all
+      - name: Build and verify the two debug-signed APKs
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/pair"
+          tools="$ANDROID_HOME/build-tools/36.0.0"
+          for side in base head; do
+            src="$RUNNER_TEMP/base"
+            if [[ "$side" == head ]]; then src="$GITHUB_WORKSPACE"; fi
+            cd "$src/android/app"
+            bash ./gradlew apk -PnxApp=peanuts -PnxAppId=touch1837 -PnxLabel="Touch Test 1837"               -PnxGames="$GAMES" -PnxPackEngine=native -PnxPackStage="$RUNNER_TEMP/native/stage"
+            apk="$out/$side.apk"
+            cp out/nxnative-android-peanuts.apk "$apk"
+            "$tools/apksigner" verify --print-certs "$apk" > "$RUNNER_TEMP/$side.certs"
+            grep 'certificate SHA-256 digest:' "$RUNNER_TEMP/$side.certs" > "$RUNNER_TEMP/$side.digest"
+            "$tools/aapt" dump badging "$apk" > "$RUNNER_TEMP/$side.badging"
+            grep -F "package: name='dev.nxnative.android.touch1837'" "$RUNNER_TEMP/$side.badging"
+            grep -F 'application-debuggable' "$RUNNER_TEMP/$side.badging"
+            for id in ${GAMES//,/ }; do
+              unzip -p "$apk" "assets/profiles/$id.profile.bin" > "$RUNNER_TEMP/profile.bin"
+              test -s "$RUNNER_TEMP/profile.bin"
+            done
+            unzip -tq "$apk" assets/pack/python.zip assets/pack/tools.zip lib/arm64-v8a/libnxpack.so
+            echo "$side.apk $(git rev-parse HEAD)" >> "$out/commits.txt"
+          done
+          cmp "$RUNNER_TEMP/base.digest" "$RUNNER_TEMP/head.digest"
+          cd "$out"
+          sha256sum base.apk head.apk > SHA256SUMS.txt
+          cat commits.txt SHA256SUMS.txt
+          ls -lh *.apk
+      - name: Upload test pair and Python runner
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: Touch-1837-Windows
+          path: ${{ runner.temp }}/pair/
+          if-no-files-found: error
+          retention-days: 7
