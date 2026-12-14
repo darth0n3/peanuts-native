@@ -23,6 +23,7 @@ void front_screen_match(int fps);
 // thread and does not block. Nothing is shown without a window
 void front_progress(const char *title, long done, long total);
 #include <stdint.h>
+#include <stdbool.h>
 // Text input box (for the software keyboard swkbd): the main thread shows a native input box and the calling thread blocks until the user confirms / cancels.
 // All text is UTF-8; max_chars is the maximum character count (0 = unlimited, only a hint for the front end; truncation is done uniformly by the caller hle_swkbd.c in UTF-16 units).
 // Confirm returns 1 and writes the result into out (including the terminating 0); cancel returns 0;
@@ -47,6 +48,10 @@ void dm_host_preload_start(int argc, char **argv);
 typedef struct { uint32_t id; float x, y; } dm_touch;
 void dm_touch_set(const dm_touch *t, int n);
 void dm_touch_script(const dm_touch *t, int n);   // scripted touches (DM_KEYS, DM_CTL; hle_hid.c): as dm_touch_set, but never recorded by DM_REC
+int touch_fill_n(void *out, int max, uint64_t now_ns);
+void touch_history_set_async(bool enabled);
+void touch_history_opmode_changing(int mode, uint64_t now_ns);
+int touch_history(void *out, int max, int n, uint64_t now_ns, int mode, bool current, void (*read)(void *, int));
 
 // Save not written (called by the host's hle_fs.c; the iOS front end provides a strong implementation of the same name that shows the native prompt "Not enough storage. Progress was not saved"; the default weak implementation only logs).
 // Timing: when a save write fails (disk full etc.) within one of the game's save transactions (between two Commits), so that this Commit is refused and the previously committed save is unchanged, it is called once per refused transaction;
