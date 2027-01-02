@@ -9,8 +9,16 @@
 // CP15, VMRS of an ID register, VMSR), no exclusives, CRC32 or MSR with the x field (the corpus has them). Every
 // load and store goes through r12, set to the middle of the test page by a MOVW/MOVT pair just before it. A
 // pre-indexed access has a small immediate offset, and a post-indexed one uses r12 itself, so both stay in the page;
-// either may write the address back to r12. An `STM` with writeback that stores r12 after a lower register is left
-// out, as the word it stores for r12 is UNKNOWN (the corpus has it).
+// either may write the address back to r12. An `STM` with writeback that stores its base after a lower register is
+// left out, as the word it stores for the base is UNKNOWN (the corpus has it).
+//
+// A narrow run (`fuzz_a32_narrow`, `fuzz_t32_narrow`) draws from the same classes, but packs the register fields of
+// the integer, VFP and Advanced SIMD classes into r0 to r3 (and the low FP registers), uses one of r0 to r3 as the
+// base of each load and store, and makes more instructions conditional: half in A32, and three units in ten an IT
+// block in T32, whose first instruction may then be a load or store. Instructions then read and write the same
+// registers, so a result meant for a register is often computed while that register's old value is still to be
+// read, inside and outside guarded code (the cases the value locations of `@davdxpx` on #660 have to get right). It
+// has its own case seeds: the plain cases, and the pinned translation in `main.rs`, stay the same.
 //
 // `ARM32_FUZZ_SEED` sets the seed (it is printed), `ARM32_FUZZ_CASES` the cases per instruction set (default 5,000)
 // and `ARM32_FUZZ_CASE` runs one case. A failure prints the seed, the case number and a shrunk reproducer.
@@ -127,7 +135,8 @@ fn small_imm(offset: MemOffset) -> bool {
     matches!(offset, MemOffset::Imm(x) if x <= MEM_OFFSET_MAX)
 }
 
-/// Whether an access through r12 stays in the page: post-indexed (the address is r12) or a small immediate offset.
+/// Whether an access through the base stays in the page: post-indexed (the address is the base) or a small immediate
+/// offset.
 fn in_page(addr: Addressing) -> bool {
     !addr.index || small_imm(addr.offset)
 }
@@ -178,14 +187,15 @@ fn canonical(insn: &DecodedInsn) -> bool {
     }
 }
 
-/// Whether a decoded candidate is in the fuzzed subset. `mem` says the candidate came from the load/store class
-/// (its base is r12).
-fn keep(insn: &DecodedInsn, mem: bool) -> bool {
+/// Whether a decoded candidate is in the fuzzed subset. `base` is the base register when the candidate came from the
+/// load/store class: r12, or in a narrow run one of r0 to r3.
+fn keep(insn: &DecodedInsn, base: Option<u32>) -> bool {
     let op = &insn.op;
     if !canonical(insn) || uses_pc(op) {
         return false;
     }
-    let base_ok = |rn: arm32_core::Reg| mem && rn.index() == 12;
+    let mem = base.is_some();
+    let base_ok = |rn: arm32_core::Reg| base == Some(rn.index() as u32);
     match *op {
         Op::Mem { addr, .. } | Op::MemDual { addr, .. } => base_ok(addr.rn) && in_page(addr),
         Op::FpMem { addr, .. } => base_ok(addr.rn),
@@ -196,8 +206,10 @@ fn keep(insn: &DecodedInsn, mem: bool) -> bool {
             wback,
             ..
         } => {
-            let unknown_base =
-                wback && !load && regs & (1 << 12) != 0 && regs.trailing_zeros() != 12;
+            let unknown_base = wback
+                && !load
+                && regs & (1 << rn.index()) != 0
+                && regs.trailing_zeros() != rn.index() as u32;
             base_ok(rn) && regs & 0x8000 == 0 && !unknown_base
         }
         Op::FpMemMulti { rn, .. } | Op::VLdSt { rn, .. } => base_ok(rn),
@@ -256,41 +268,69 @@ fn keep(insn: &DecodedInsn, mem: bool) -> bool {
     }
 }
 
+/// The bits a narrow run clears in an A32 word of each class: bits 3:2 of the register fields (19:16, 15:12,
+/// 11:8 and 3:0 where the class has them), so each field names r0 to r3, or a low FP register. The base field of a
+/// load or store (set apart), the register lists of `LDM`/`STM` and `VLDM`/`VSTM`, and the coprocessor field of VFP
+/// stay.
+const A32_NARROW: [u32; 4] = [0x000C_CC0C, 0x000C_C00C, 0x0000_C00C, 0];
+
 /// One fuzzed A32 instruction, with the MOVW/MOVT pair before it when it is a load or store.
-fn a32_unit(rng: &mut Rng, addr: u32) -> Vec<u32> {
+fn a32_unit(rng: &mut Rng, addr: u32, narrow: bool) -> Vec<u32> {
     loop {
-        let cond = if rng.chance(70) { 0xE } else { rng.below(15) };
+        let base = if narrow { rng.below(4) } else { 12 };
+        let cond = if rng.chance(if narrow { 50 } else { 70 }) {
+            0xE
+        } else {
+            rng.below(15)
+        };
         let r = rng.u32();
-        let (word, mem) = match rng.below(100) {
-            0..=29 => ((cond << 28) | (r & 0x03FF_FFFF), false), // data processing, multiply, misc
-            30..=39 => ((cond << 28) | 0x0600_0010 | (r & 0x01FF_FFEF), false), // media
-            40..=59 => ((cond << 28) | 0x0E00_0A00 | (r & 0x00FF_F1FF), false), // VFP
-            60..=84 => (0xF200_0000 | (r & 0x01FF_FFFF), false), // Advanced SIMD data processing
-            85..=89 => (0xF400_0000 | (12 << 16) | (r & 0x00E0_FFFF), true), // Advanced SIMD loads, stores
-            90..=93 => (
-                (cond << 28) | 0x0400_0000 | (12 << 16) | (r & 0x03F0_F3FF),
+        let (word, mem, clear) = match rng.below(100) {
+            0..=29 => ((cond << 28) | (r & 0x03FF_FFFF), false, A32_NARROW[0]), // data processing, multiply, misc
+            30..=39 => (
+                (cond << 28) | 0x0600_0010 | (r & 0x01FF_FFEF),
+                false,
+                A32_NARROW[0],
+            ), // media
+            40..=59 => (
+                (cond << 28) | 0x0E00_0A00 | (r & 0x00FF_F1FF),
+                false,
+                A32_NARROW[1],
+            ), // VFP
+            60..=84 => (0xF200_0000 | (r & 0x01FF_FFFF), false, A32_NARROW[1]), // Advanced SIMD data processing
+            85..=89 => (
+                0xF400_0000 | (base << 16) | (r & 0x00E0_FFFF),
                 true,
+                A32_NARROW[2],
+            ), // Advanced SIMD loads, stores
+            90..=93 => (
+                (cond << 28) | 0x0400_0000 | (base << 16) | (r & 0x03F0_F3FF),
+                true,
+                A32_NARROW[2],
             ), // LDR/STR
             94..=96 => (
-                (cond << 28) | 0x0000_0090 | (12 << 16) | (r & 0x01F0_FF6F),
+                (cond << 28) | 0x0000_0090 | (base << 16) | (r & 0x01F0_FF6F),
                 true,
+                A32_NARROW[2],
             ), // extra loads and stores, by immediate or (post-indexed) by register
             97 => (
-                (cond << 28) | 0x0800_0000 | (12 << 16) | (r & 0x01B0_7FFF),
+                (cond << 28) | 0x0800_0000 | (base << 16) | (r & 0x01B0_7FFF),
                 true,
+                A32_NARROW[3],
             ), // LDM/STM
             _ => (
-                (cond << 28) | 0x0C00_0A00 | (12 << 16) | (r & 0x01F0_F1FF),
+                (cond << 28) | 0x0C00_0A00 | (base << 16) | (r & 0x01F0_F1FF),
                 true,
+                A32_NARROW[3],
             ), // VLDR/VSTR, VLDM/VSTM
         };
+        let word = if narrow { word & !clear } else { word };
         let at = if mem { addr + 8 } else { addr };
         let insn = decode_a32(word, at);
-        if keep(&insn, mem) {
+        if keep(&insn, mem.then_some(base)) {
             return if mem {
                 vec![
-                    a32::movw(12, MEM_BASE & 0xFFFF),
-                    a32::movt(12, MEM_BASE >> 16),
+                    a32::movw(base, MEM_BASE & 0xFFFF),
+                    a32::movt(base, MEM_BASE >> 16),
                     word,
                 ]
             } else {
@@ -313,21 +353,46 @@ fn t32_wide(hw0: u16) -> bool {
 
 /// One fuzzed T32 unit: an instruction (with the MOVW/MOVT pair before a load or store), or an IT instruction with
 /// the instructions it covers.
-fn t32_unit(rng: &mut Rng, addr: u32) -> Vec<u16> {
-    if rng.chance(10) {
-        if let Some(u) = t32_it_unit(rng, addr) {
+fn t32_unit(rng: &mut Rng, addr: u32, narrow: bool) -> Vec<u16> {
+    if rng.chance(if narrow { 30 } else { 10 }) {
+        if let Some(u) = t32_it_unit(rng, addr, narrow) {
             return u;
         }
     }
-    let (halves, _) = t32_insn(rng, addr, ItState::NONE, true);
+    let (halves, _) = t32_insn(rng, addr, ItState::NONE, true, narrow);
     halves
 }
 
+/// The bits a narrow run clears in the two halfwords of a T32 candidate, as [`A32_NARROW`] does: bit 2 of the 3-bit
+/// fields of a 16-bit instruction (bits 2:0, 5:3 and 8:6), bits 3:2 of the 4-bit fields of a 32-bit one (`Rn` in the
+/// first halfword, `Rt`, `Rd` and `Rm` in the second). The base field of a load or store (set apart) and the
+/// coprocessor field of VFP stay.
+fn t32_narrow(class: u32, hw0: u16) -> (u16, u16) {
+    match class {
+        0..=35 if !t32_wide(hw0) => (0x0124, 0),
+        0..=35 => (0, 0),
+        36..=47 if hw0 & 0x0C00 == 0x0C00 => (0x000C, 0xC00C), // coprocessor, VFP
+        36..=47 | 60..=69 => (0x000C, 0x0C0C),
+        48..=59 | 70..=84 => (0x000C, 0xC00C),
+        85..=93 => (0, 0xC00C),
+        94..=96 => (0, 0xCC00),
+        _ => (0, 0xC000),
+    }
+}
+
 /// A T32 instruction valid at `addr` under `it`; with `allow_mem`, maybe a load or store with its MOVW/MOVT pair.
-fn t32_insn(rng: &mut Rng, addr: u32, it: ItState, allow_mem: bool) -> (Vec<u16>, DecodedInsn) {
+fn t32_insn(
+    rng: &mut Rng,
+    addr: u32,
+    it: ItState,
+    allow_mem: bool,
+    narrow: bool,
+) -> (Vec<u16>, DecodedInsn) {
     loop {
+        let base = if narrow { rng.below(4) as u16 } else { 12 };
         let r = rng.u32();
-        let (hw0, hw1, mem) = match rng.below(100) {
+        let class = rng.below(100);
+        let (hw0, hw1, mem) = match class {
             0..=35 => {
                 let mut h = r as u16;
                 if t32_wide(h) {
@@ -347,21 +412,27 @@ fn t32_insn(rng: &mut Rng, addr: u32, it: ItState, allow_mem: bool) -> (Vec<u16>
                 (r >> 16) as u16,
                 false,
             ), // ASIMD
-            85..=89 if allow_mem => (0xF800 | (r as u16 & 0x01F0) | 12, (r >> 16) as u16, true),
-            90..=93 if allow_mem => (0xF900 | (r as u16 & 0x00F0) | 12, (r >> 16) as u16, true),
-            94..=96 if allow_mem => (0xE800 | (r as u16 & 0x01F0) | 12, (r >> 16) as u16, true),
-            97..=99 if allow_mem => (0xEC00 | (r as u16 & 0x03F0) | 12, (r >> 16) as u16, true),
+            85..=89 if allow_mem => (0xF800 | (r as u16 & 0x01F0) | base, (r >> 16) as u16, true),
+            90..=93 if allow_mem => (0xF900 | (r as u16 & 0x00F0) | base, (r >> 16) as u16, true),
+            94..=96 if allow_mem => (0xE800 | (r as u16 & 0x01F0) | base, (r >> 16) as u16, true),
+            97..=99 if allow_mem => (0xEC00 | (r as u16 & 0x03F0) | base, (r >> 16) as u16, true),
             _ => continue,
+        };
+        let (hw0, hw1) = if narrow {
+            let (c0, c1) = t32_narrow(class, hw0);
+            (hw0 & !c0, hw1 & !c1)
+        } else {
+            (hw0, hw1)
         };
         let at = if mem { addr + 8 } else { addr };
         let insn = decode_t32(hw0, hw1, at, it);
-        if matches!(insn.op, Op::It { .. }) || !keep(&insn, mem) {
+        if matches!(insn.op, Op::It { .. }) || !keep(&insn, mem.then_some(u32::from(base))) {
             continue;
         }
         let mut out = Vec::new();
         if mem {
-            out.extend(t32_mov16(false, 12, (MEM_BASE & 0xFFFF) as u16));
-            out.extend(t32_mov16(true, 12, (MEM_BASE >> 16) as u16));
+            out.extend(t32_mov16(false, base, (MEM_BASE & 0xFFFF) as u16));
+            out.extend(t32_mov16(true, base, (MEM_BASE >> 16) as u16));
         }
         out.push(hw0);
         if insn.width == 4 {
@@ -371,8 +442,9 @@ fn t32_insn(rng: &mut Rng, addr: u32, it: ItState, allow_mem: bool) -> (Vec<u16>
     }
 }
 
-/// `IT` and the one to four instructions it covers, or `None` when the random IT is not valid.
-fn t32_it_unit(rng: &mut Rng, addr: u32) -> Option<Vec<u16>> {
+/// `IT` and the one to four instructions it covers, or `None` when the random IT is not valid. In a narrow run the
+/// first covered instruction may be a load or store, with its MOVW/MOVT pair before the `IT`.
+fn t32_it_unit(rng: &mut Rng, addr: u32, narrow: bool) -> Option<Vec<u16>> {
     let firstcond = rng.below(14) as u16;
     let mask = (rng.below(15) + 1) as u16;
     let it_hw = 0xBF00 | firstcond << 4 | mask;
@@ -383,8 +455,17 @@ fn t32_it_unit(rng: &mut Rng, addr: u32) -> Option<Vec<u16>> {
     let mut out = vec![it_hw];
     let mut it = next_it_state(&it_insn, ItState::NONE);
     let mut at = addr + 2;
+    // A narrow run may make the first covered instruction a load or store: its MOVW/MOVT pair moves in front of the
+    // IT, so the base is set whichever arm runs.
+    let mut first = narrow;
     while it.in_it() {
-        let (halves, insn) = t32_insn(rng, at, it, false);
+        let (mut halves, insn) = t32_insn(rng, at, it, first, narrow);
+        if first && halves.len() > usize::from(insn.width / 2) {
+            let body = halves.split_off(4);
+            out.splice(0..0, halves);
+            halves = body;
+        }
+        first = false;
         at += 2 * halves.len() as u32;
         out.extend(halves);
         it = next_it_state(&insn, it);
@@ -392,26 +473,26 @@ fn t32_it_unit(rng: &mut Rng, addr: u32) -> Option<Vec<u16>> {
     Some(out)
 }
 
-fn a32_case(rng: &mut Rng) -> (StateIn, Vec<Vec<u32>>) {
+fn a32_case(rng: &mut Rng, narrow: bool) -> (StateIn, Vec<Vec<u32>>) {
     let state = random_state(rng, false);
     let n = 1 + rng.below(12);
     let mut units = Vec::new();
     let mut addr = layout::CODE;
     for _ in 0..n {
-        let u = a32_unit(rng, addr);
+        let u = a32_unit(rng, addr, narrow);
         addr += 4 * u.len() as u32;
         units.push(u);
     }
     (state, units)
 }
 
-fn t32_case(rng: &mut Rng) -> (StateIn, Vec<Vec<u16>>) {
+fn t32_case(rng: &mut Rng, narrow: bool) -> (StateIn, Vec<Vec<u16>>) {
     let state = random_state(rng, true);
     let n = 1 + rng.below(12);
     let mut units = Vec::new();
     let mut addr = layout::CODE;
     for _ in 0..n {
-        let u = t32_unit(rng, addr);
+        let u = t32_unit(rng, addr, narrow);
         addr += 2 * u.len() as u32;
         units.push(u);
     }
@@ -441,14 +522,20 @@ fn case_rng(seed: u64, isa: u64, index: u64) -> Rng {
     Rng::new(r.next() ^ index.wrapping_mul(0x9FB2_1C65_1E98_DF25))
 }
 
-/// The code of fuzz case `index` with `seed`, as the runners get it, for the pinned translation in `main.rs`.
-pub fn generated_code(thumb: bool, seed: u64, index: u64) -> Vec<u8> {
-    let mut rng = case_rng(seed, u64::from(thumb), index);
+/// The seed tag of an instruction set's cases: 0 and 1 for the plain A32 and T32 runs, 2 and 3 for the narrow ones.
+fn isa_tag(thumb: bool, narrow: bool) -> u64 {
+    u64::from(thumb) | u64::from(narrow) << 1
+}
+
+/// The code of fuzz case `index` with `seed`, as the runners get it, for the pinned translation and the instruction
+/// counts in `main.rs`.
+pub fn generated_code(thumb: bool, narrow: bool, seed: u64, index: u64) -> Vec<u8> {
+    let mut rng = case_rng(seed, isa_tag(thumb, narrow), index);
     if thumb {
-        let (_, units) = t32_case(&mut rng);
+        let (_, units) = t32_case(&mut rng, narrow);
         code_bytes(Code::T32(&units.concat()))
     } else {
-        let (_, units) = a32_case(&mut rng);
+        let (_, units) = a32_case(&mut rng, narrow);
         code_bytes(Code::A32(&units.concat()))
     }
 }
@@ -540,10 +627,14 @@ struct Tally {
     kinds: BTreeMap<String, usize>,
 }
 
+/// A case generator: the state and the units of one case, plain or narrow.
+type Generator<T> = fn(&mut Rng, bool) -> (StateIn, Vec<Vec<T>>);
+
 /// One instruction set's generator and how its code is held.
 struct Isa<T: 'static> {
     name: &'static str,
-    generate: fn(&mut Rng) -> (StateIn, Vec<Vec<T>>),
+    thumb: bool,
+    generate: Generator<T>,
     code: for<'a> fn(&'a [T]) -> Code<'a>,
 }
 
@@ -557,12 +648,14 @@ fn t32_code(h: &[u16]) -> Code<'_> {
 
 const A32_ISA: Isa<u32> = Isa {
     name: "A32",
+    thumb: false,
     generate: a32_case,
     code: a32_code,
 };
 
 const T32_ISA: Isa<u16> = Isa {
     name: "T32",
+    thumb: true,
     generate: t32_case,
     code: t32_code,
 };
@@ -570,14 +663,16 @@ const T32_ISA: Isa<u16> = Isa {
 /// Run exactly one block per index. Preserve the original failure alongside the reduction.
 fn fuzz_case<T: Copy>(
     isa: &Isa<T>,
+    narrow: bool,
     seed: u64,
     index: usize,
     qemu: Option<&Path>,
     tally: &Mutex<Tally>,
 ) -> Option<String> {
-    let mut rng = case_rng(seed, u64::from(isa.name == "T32"), index as u64);
-    let name = format!("fuzz {} seed {seed:#x} case {index}", isa.name);
-    let (state, units) = (isa.generate)(&mut rng);
+    let mut rng = case_rng(seed, isa_tag(isa.thumb, narrow), index as u64);
+    let run = if narrow { " narrow" } else { "" };
+    let name = format!("fuzz {}{run} seed {seed:#x} case {index}", isa.name);
+    let (state, units) = (isa.generate)(&mut rng, narrow);
     let code = units.concat();
     let check = |c: &[T]| {
         let case = Case {
@@ -632,16 +727,17 @@ fn fuzz_case<T: Copy>(
     })
 }
 
-/// Runs the fuzzer for one instruction set and returns every failure, shrunk.
-pub fn run(thumb: bool, qemu: Option<&Path>) -> Vec<String> {
+/// Runs the fuzzer for one instruction set, plain or narrow, and returns every failure, shrunk.
+pub fn run(thumb: bool, narrow: bool, qemu: Option<&Path>) -> Vec<String> {
     if thumb {
-        run_isa(&T32_ISA, qemu)
+        run_isa(&T32_ISA, narrow, qemu)
     } else {
-        run_isa(&A32_ISA, qemu)
+        run_isa(&A32_ISA, narrow, qemu)
     }
 }
 
-fn run_isa<T: Copy + Sync>(isa: &Isa<T>, qemu: Option<&Path>) -> Vec<String> {
+fn run_isa<T: Copy + Sync>(isa: &Isa<T>, narrow: bool, qemu: Option<&Path>) -> Vec<String> {
+    let run = if narrow { " narrow" } else { "" };
     let seed = seed();
     let cases = env_u64("ARM32_FUZZ_CASES").unwrap_or(5_000) as usize;
     let only = env_u64("ARM32_FUZZ_CASE");
@@ -649,7 +745,7 @@ fn run_isa<T: Copy + Sync>(isa: &Isa<T>, qemu: Option<&Path>) -> Vec<String> {
         cases > 0 && only.is_none_or(|i| i < cases as u64),
         "invalid fuzz selection: index {only:?}, cases {cases}"
     );
-    eprintln!("fuzz {}: seed {seed:#x}, {cases} cases", isa.name);
+    eprintln!("fuzz {}{run}: seed {seed:#x}, {cases} cases", isa.name);
     let failures = Mutex::new(Vec::new());
     let tally = Mutex::new(Tally::default());
     let next = AtomicUsize::new(0);
@@ -667,7 +763,7 @@ fn run_isa<T: Copy + Sync>(isa: &Isa<T>, qemu: Option<&Path>) -> Vec<String> {
                     if only.is_some_and(|o| o != i as u64) {
                         continue;
                     }
-                    if let Some(f) = fuzz_case(isa, seed, i, qemu, &tally) {
+                    if let Some(f) = fuzz_case(isa, narrow, seed, i, qemu, &tally) {
                         failures.lock().unwrap().push(f);
                     }
                 }
@@ -685,7 +781,7 @@ fn run_isa<T: Copy + Sync>(isa: &Isa<T>, qemu: Option<&Path>) -> Vec<String> {
             .join(", ")
     };
     eprintln!(
-        "fuzz {}: {} cases run; {} early oracle SIGILLs \
+        "fuzz {}{run}: {} cases run; {} early oracle SIGILLs \
          ({} distinct words: {}); {} operation kinds: {}",
         isa.name,
         t.run,
@@ -697,7 +793,8 @@ fn run_isa<T: Copy + Sync>(isa: &Isa<T>, qemu: Option<&Path>) -> Vec<String> {
     );
     // ARM32_FUZZ_UNDEF_OUT=<dir> writes those words, one per line, to check them against a disassembler.
     if let Some(dir) = std::env::var_os("ARM32_FUZZ_UNDEF_OUT") {
-        let path = Path::new(&dir).join(format!("oracle-undefined-{}.txt", isa.name));
+        let narrow_tag = if narrow { "-narrow" } else { "" };
+        let path = Path::new(&dir).join(format!("oracle-undefined-{}{narrow_tag}.txt", isa.name));
         let text: String = t
             .undefined_words
             .iter()
@@ -722,8 +819,8 @@ fn t32_movw_movt_encodings() {
 fn generators_are_deterministic() {
     for thumb in [false, true] {
         for i in 0..200 {
-            let a = format!("{:?}", gen_case(thumb, 7, i));
-            let b = format!("{:?}", gen_case(thumb, 7, i));
+            let a = format!("{:?}", gen_case(thumb, false, 7, i));
+            let b = format!("{:?}", gen_case(thumb, false, 7, i));
             assert_eq!(a, b);
         }
     }
@@ -735,11 +832,11 @@ fn generators_emit_writeback() {
     for thumb in [false, true] {
         let mut seen = BTreeSet::new();
         for i in 0..2_000 {
-            let mut rng = case_rng(7, u64::from(thumb), i);
+            let mut rng = case_rng(7, isa_tag(thumb, false), i);
             let ops = if thumb {
-                decoded(Code::T32(&t32_case(&mut rng).1.concat()))
+                decoded(Code::T32(&t32_case(&mut rng, false).1.concat()))
             } else {
-                decoded(Code::A32(&a32_case(&mut rng).1.concat()))
+                decoded(Code::A32(&a32_case(&mut rng, false).1.concat()))
             };
             for (_, w, op) in ops {
                 seen.insert(match op {
@@ -791,13 +888,134 @@ fn generators_emit_writeback() {
     }
 }
 
-fn gen_case(thumb: bool, seed: u64, i: u64) -> (StateIn, Vec<u32>) {
-    let mut rng = case_rng(seed, u64::from(thumb), i);
+fn gen_case(thumb: bool, narrow: bool, seed: u64, i: u64) -> (StateIn, Vec<u32>) {
+    let mut rng = case_rng(seed, isa_tag(thumb, narrow), i);
     if thumb {
-        let (s, u) = t32_case(&mut rng);
+        let (s, u) = t32_case(&mut rng, narrow);
         (s, u.into_iter().flatten().map(u32::from).collect())
     } else {
-        let (s, u) = a32_case(&mut rng);
+        let (s, u) = a32_case(&mut rng, narrow);
         (s, u.into_iter().flatten().collect())
+    }
+}
+
+/// How many of a block's writes to registers other than r12, outside and inside guarded bodies, have a value that is
+/// computed while the old value of the same register still has a read to come: in `SetReg(r, %v)`, a read of a
+/// `GetReg(r)` value after the op that defines `%v`. Lowering reads before it writes, so no value is read after a
+/// write to its own register; these are the writes that must not go straight into the host register of `r`
+/// (`@davdxpx`'s second rule on #660), and where a value that names `r` has to move out first (his first rule).
+/// Writes to r12 are left out: every load and store of the plain run writes its address back to that base.
+fn clobber_hazards(block: &arm32_core::ir::Block) -> (usize, usize) {
+    use arm32_core::ir::{Op as IrOp, Stmt};
+    let insts: Vec<_> = block
+        .body
+        .iter()
+        .flat_map(|stmt| match stmt {
+            Stmt::Inst(i) => vec![(i, false)],
+            Stmt::Guarded { body, .. } => body.iter().map(|i| (i, true)).collect(),
+        })
+        .collect();
+    let mut def: BTreeMap<u32, usize> = BTreeMap::new();
+    let mut read_from: BTreeMap<u32, usize> = BTreeMap::new();
+    for (at, (inst, _)) in insts.iter().enumerate() {
+        for v in &inst.results {
+            def.insert(v.0, at);
+        }
+        if let IrOp::GetReg(r) = inst.op {
+            read_from.insert(inst.results[0].0, r.index());
+        }
+    }
+    // the positions where a value read from each register is used
+    let mut reads: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    for (at, (inst, _)) in insts.iter().enumerate() {
+        for v in inst.op.operands() {
+            if let Some(r) = read_from.get(&v.0) {
+                reads.entry(*r).or_default().push(at);
+            }
+        }
+    }
+    let mut count = (0, 0);
+    for (at, (inst, in_guard)) in insts.iter().enumerate() {
+        let IrOp::SetReg(r, v) = inst.op else {
+            continue;
+        };
+        if r.index() == 12 {
+            continue;
+        }
+        let Some(&from) = def.get(&v.0) else {
+            continue;
+        };
+        let hazard = reads
+            .get(&r.index())
+            .is_some_and(|uses| uses.iter().any(|&u| from < u && u < at));
+        if hazard && *in_guard {
+            count.1 += 1;
+        } else if hazard {
+            count.0 += 1;
+        }
+    }
+    count
+}
+
+/// The cases of one run with a block that has such a write ([`clobber_hazards`]), outside and inside guarded bodies.
+fn cases_with_clobber_hazards(thumb: bool, narrow: bool, cases: u64) -> (usize, usize) {
+    use arm32_xlate::discover::{DiscoverOptions, Image, Reason, Seed, discover};
+    let (mut plain, mut guarded) = (0, 0);
+    for i in 0..cases {
+        let code = generated_code(thumb, narrow, 7, i);
+        let modules = [Image {
+            base: layout::CODE,
+            bytes: &code,
+            text: 0..code.len() as u32,
+        }];
+        let seed = Seed {
+            key: layout::CODE | u32::from(thumb),
+            reason: Reason::Entry,
+        };
+        let d = discover(&modules, &[seed], &DiscoverOptions::default());
+        let (mut p, mut g) = (0, 0);
+        for key in d.blocks.keys() {
+            let built = d.build(&modules, *key).expect("a fuzz block builds");
+            let (bp, bg) = clobber_hazards(&built.block);
+            p += bp;
+            g += bg;
+        }
+        plain += usize::from(p > 0);
+        guarded += usize::from(g > 0);
+    }
+    (plain, guarded)
+}
+
+/// The narrow run makes values computed while the old value of their register is still to be read, inside and
+/// outside guarded code; in at least one case in forty of each instruction set, against about none in the plain run.
+#[test]
+fn narrow_generators_reuse_registers() {
+    const CASES: u64 = 1_000;
+    for thumb in [false, true] {
+        let plain = cases_with_clobber_hazards(thumb, false, CASES);
+        let narrow = cases_with_clobber_hazards(thumb, true, CASES);
+        eprintln!(
+            "thumb {thumb}: of {CASES} cases, plain {} outside and {} inside guarded code, narrow {} and {}",
+            plain.0, plain.1, narrow.0, narrow.1
+        );
+        let least = (CASES / 40) as usize;
+        assert!(
+            narrow.0 >= least && narrow.1 >= least,
+            "thumb {thumb}: narrow {narrow:?}, plain {plain:?}"
+        );
+    }
+}
+
+/// The narrow generators are deterministic, and differ from the plain ones.
+#[test]
+fn narrow_generators_are_deterministic_and_separate() {
+    for thumb in [false, true] {
+        let mut differ = 0;
+        for i in 0..200 {
+            let a = format!("{:?}", gen_case(thumb, true, 7, i));
+            assert_eq!(a, format!("{:?}", gen_case(thumb, true, 7, i)));
+            differ += usize::from(a != format!("{:?}", gen_case(thumb, false, 7, i)));
+        }
+        assert!(differ > 190, "thumb {thumb}: only {differ} of 200 differ");
     }
 }

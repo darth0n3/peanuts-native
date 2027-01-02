@@ -165,7 +165,7 @@ fn owned_temp_dir_leaves_existing_paths_alone() {
 #[test]
 fn fuzz_a32() {
     let qemu = qemu_runner::qemu_or_skip("fuzz_a32");
-    let failures = fuzz::run(false, qemu.as_deref());
+    let failures = fuzz::run(false, false, qemu.as_deref());
     assert!(
         failures.is_empty(),
         "{} of the A32 cases disagree (seed {:#x}); the first ones:\n{}",
@@ -184,10 +184,49 @@ fn fuzz_a32() {
 #[test]
 fn fuzz_t32() {
     let qemu = qemu_runner::qemu_or_skip("fuzz_t32");
-    let failures = fuzz::run(true, qemu.as_deref());
+    let failures = fuzz::run(true, false, qemu.as_deref());
     assert!(
         failures.is_empty(),
         "{} of the T32 cases disagree (seed {:#x}); the first ones:\n{}",
+        failures.len(),
+        fuzz::seed(),
+        failures
+            .iter()
+            .take(5)
+            .cloned()
+            .collect::<Vec<_>>()
+            .join("\n")
+    );
+}
+
+/// The differential fuzz run with few registers (`fuzz` module comment), A32: values outlive a write to their own
+/// register, inside and outside guarded code.
+#[test]
+fn fuzz_a32_narrow() {
+    let qemu = qemu_runner::qemu_or_skip("fuzz_a32_narrow");
+    let failures = fuzz::run(false, true, qemu.as_deref());
+    assert!(
+        failures.is_empty(),
+        "{} of the narrow A32 cases disagree (seed {:#x}); the first ones:\n{}",
+        failures.len(),
+        fuzz::seed(),
+        failures
+            .iter()
+            .take(5)
+            .cloned()
+            .collect::<Vec<_>>()
+            .join("\n")
+    );
+}
+
+/// The differential fuzz run with few registers, T32.
+#[test]
+fn fuzz_t32_narrow() {
+    let qemu = qemu_runner::qemu_or_skip("fuzz_t32_narrow");
+    let failures = fuzz::run(true, true, qemu.as_deref());
+    assert!(
+        failures.is_empty(),
+        "{} of the narrow T32 cases disagree (seed {:#x}); the first ones:\n{}",
         failures.len(),
         fuzz::seed(),
         failures
@@ -225,7 +264,7 @@ fn translation_of_the_corpus_and_the_fuzzer_is_pinned() {
         for i in 0..PIN_FUZZ_CASES {
             programs.push((
                 format!("fuzz {thumb} {i}"),
-                fuzz::generated_code(thumb, PIN_SEED, i),
+                fuzz::generated_code(thumb, false, PIN_SEED, i),
                 thumb,
             ));
         }
