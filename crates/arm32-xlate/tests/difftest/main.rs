@@ -322,3 +322,71 @@ fn translation_of_the_corpus_and_the_fuzzer_is_pinned() {
         "the translated code changed: bump XLATE_REVISION and pin the new hash"
     );
 }
+
+/// Host instructions per guest instruction, over the corpus and the first `COUNT_FUZZ_CASES` cases of each fuzz run,
+/// unoptimized and optimized, printed for each set (run with `--nocapture`). Nothing is asserted beyond that every
+/// set translates: the numbers are the baseline the value locations of `@davdxpx` on #660 are measured against. The
+/// host count is the whole CODE section after `exit_common`, stubs included; the guest count is the instructions of
+/// every block discovery builds.
+/// Programs to translate: the code and whether it is T32.
+type Programs = Vec<(Vec<u8>, bool)>;
+
+#[test]
+fn host_instructions_per_guest_instruction() {
+    const COUNT_FUZZ_CASES: u64 = 1_000;
+    const COUNT_SEED: u64 = 0x5EED_A32A_7332;
+    let mut sets: Vec<(String, Programs)> = Vec::new();
+    for thumb in [false, true] {
+        let isa = if thumb { "T32" } else { "A32" };
+        let corpus = corpus::programs()
+            .into_iter()
+            .filter(|(_, code)| matches!(code, Code::T32(_)) == thumb)
+            .map(|(_, code)| (code_bytes(code), thumb))
+            .collect();
+        sets.push((format!("corpus {isa}"), corpus));
+        for narrow in [false, true] {
+            let cases = (0..COUNT_FUZZ_CASES)
+                .map(|i| (fuzz::generated_code(thumb, narrow, COUNT_SEED, i), thumb))
+                .collect();
+            let run = if narrow { "narrow" } else { "plain" };
+            sets.push((format!("fuzz {run} {isa}"), cases));
+        }
+    }
+    for (name, programs) in &sets {
+        let (mut guest, mut host) = ([0u64; 2], [0u64; 2]);
+        for (code, thumb) in programs {
+            let image = Image {
+                base: layout::CODE,
+                bytes: code,
+                text: 0..code.len() as u32,
+            };
+            let seed = Seed {
+                key: layout::CODE | u32::from(*thumb),
+                reason: Reason::Entry,
+            };
+            let modules = [image];
+            let d = discover(&modules, &[seed], &DiscoverOptions::default());
+            let insns: u64 = d
+                .blocks
+                .keys()
+                .map(|key| d.build(&modules, *key).expect("block builds").insns.len() as u64)
+                .sum();
+            for (slot, optimize) in [false, true].into_iter().enumerate() {
+                let c = translate(&modules, &d, &[], &TranslateOptions { optimize })
+                    .unwrap_or_else(|e| panic!("{name}: {e}"));
+                let start = c.entries.iter().map(|e| e.code_off).min().unwrap_or(0);
+                guest[slot] += insns;
+                host[slot] += (c.code.len() as u64 - u64::from(start)) / 4;
+            }
+        }
+        assert!(guest[0] > 0, "{name}: no guest instructions");
+        let ratio = |i: usize| host[i] as f64 / guest[i] as f64;
+        eprintln!(
+            "{name}: {} programs, {} guest instructions; host per guest {:.2} unoptimized, {:.2} optimized",
+            programs.len(),
+            guest[0],
+            ratio(0),
+            ratio(1)
+        );
+    }
+}
